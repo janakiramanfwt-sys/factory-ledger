@@ -269,8 +269,12 @@ const STORAGE_KEY = 'factory-ledger-data';
 // Bump this with each release you hand out, and add an entry to CHANGELOG.
 // There's no internet auto-update (this app is fully offline) — this just
 // shows a "what's new" note the first time someone opens a newer copy.
-const APP_VERSION = '1.3.3';
+const APP_VERSION = '1.3.4';
 const CHANGELOG = [
+  { version:'1.3.4', notes:[
+    'New Entry now lets you enter GST (CGST / SGST / IGST) either as % or as a flat ₹ Amount',
+    'Auto-updater now checks on startup, asks before downloading, shows progress, and restarts to install'
+  ]},
   { version:'1.3.3', notes:[
     'Dashboard Income & Expenses now shows Today / Monthly views with Party filter and Party Debit/Credit balances inside the table',
     'Added Edit entry button next to Delete entry in Ledger Report',
@@ -315,11 +319,13 @@ let settingsOpen = false;
 let printPreviewOpen = false;
 let printBw = false;
 let whatsNewOpen = false;
-let updateState = { status: '', version: '' };
+let updateState = { status: '', version: '', percent: 0 };
+let updatePromptDismissed = false;
 function updateStatusText(){
   if(updateState.status==='checking') return 'Checking for updates…';
-  if(updateState.status==='available') return `Downloading v${updateState.version||''}…`;
-  if(updateState.status==='downloaded') return `v${updateState.version||''} ready — restart to apply.`;
+  if(updateState.status==='available') return `Update v${updateState.version||''} is available.`;
+  if(updateState.status==='downloading') return `Downloading update… ${updateState.percent||0}%`;
+  if(updateState.status==='downloaded') return `v${updateState.version||''} ready — restarting to apply.`;
   if(updateState.status==='latest') return 'You are on the latest version.';
   if(updateState.status==='offline') return 'Offline or no update found.';
   if(updateState.status==='dev') return 'Updates are active in the installed .exe.';
@@ -327,7 +333,7 @@ function updateStatusText(){
 }
 
 // ---- new entry draft state ----
-let draft = { type:'sale', partyId:'', agentId:'', date: todayStr(), items:[ blankItem() ], gstType:'intra', cgstRate:2.5, sgstRate:2.5, igstRate:5, packaging:'', commission:'', commissionType:'amount', paid:false, amount:'', mode:'Cash', note:'', newPartyName:'', newPartyType:'customer', newOpeningBalance:'', newOpeningSide:'dr', newAgentName:'' };
+let draft = { type:'sale', partyId:'', agentId:'', date: todayStr(), items:[ blankItem() ], gstType:'intra', taxType:'percent', cgstRate:2.5, sgstRate:2.5, igstRate:5, packaging:'', commission:'', commissionType:'amount', paid:false, amount:'', mode:'Cash', note:'', newPartyName:'', newPartyType:'customer', newOpeningBalance:'', newOpeningSide:'dr', newAgentName:'' };
 let ledgerSel = { partyId:'', from:'', to:'', view:'ledger' };
 let summarySel = { mode:'daily', basis:'billing', partyId:'', date: todayStr(), month: todayStr().slice(0,7) };
 let editingPartyId = null;
@@ -380,17 +386,26 @@ async function saveData(){
 }
 
 // ================= COMPUTATIONS =================
-function entryTotals(items, cgstRate, sgstRate, gstType, igstRate, packaging, commissionValue, commissionType){
+function entryTotals(items, cgstRate, sgstRate, gstType, igstRate, packaging, commissionValue, commissionType, taxType){
   const itemsSubtotal = items.reduce((s,it)=> s + (Number(it.qty)||0)*(Number(it.rate)||0), 0);
   const pack = Number(packaging)||0;
   const commVal = Number(commissionValue)||0;
   const taxable = itemsSubtotal + pack;
   let cgstAmt=0, sgstAmt=0, igstAmt=0;
-  if(gstType==='inter'){
-    igstAmt = taxable * (Number(igstRate)||0)/100;
+  if(taxType==='amount'){
+    if(gstType==='inter'){
+      igstAmt = Number(igstRate)||0;
+    } else {
+      cgstAmt = Number(cgstRate)||0;
+      sgstAmt = Number(sgstRate)||0;
+    }
   } else {
-    cgstAmt = taxable * (Number(cgstRate)||0)/100;
-    sgstAmt = taxable * (Number(sgstRate)||0)/100;
+    if(gstType==='inter'){
+      igstAmt = taxable * (Number(igstRate)||0)/100;
+    } else {
+      cgstAmt = taxable * (Number(cgstRate)||0)/100;
+      sgstAmt = taxable * (Number(sgstRate)||0)/100;
+    }
   }
   const comm = commissionType==='percent' ? (taxable * commVal/100) : commVal;
   const raw = taxable + cgstAmt + sgstAmt + igstAmt - comm;
@@ -423,6 +438,7 @@ function render(){
     ${settingsOpen ? renderSettings() : ''}
     ${printPreviewOpen ? renderPrintPreview() : ''}
     ${whatsNewOpen ? renderWhatsNew() : ''}
+    ${renderUpdateModal()}
   `;
   // handlers are bound once via initEventDelegation() — no rebinding needed here
 }
@@ -442,6 +458,38 @@ function renderWhatsNew(){
     <h3>🆕 What's New — v${escapeHtml(APP_VERSION)}</h3>
     ${rows}
     <button class="btn" id="whatsNewCloseBtn" style="width:100%;margin-top:6px;">Got it, thanks!</button>
+  </div>`;
+}
+
+function renderUpdateModal(){
+  if(!(window.ledgerAPI && window.ledgerAPI.downloadUpdate)) return '';
+  if(updatePromptDismissed) return '';
+  const st = updateState.status;
+  if(st!=='available' && st!=='downloading' && st!=='downloaded') return '';
+  const ver = escapeHtml(updateState.version || '');
+  let body = '';
+  let actions = '';
+  if(st==='available'){
+    body = `<p style="font-size:13.5px;margin:0 0 14px;">Version <strong>v${ver}</strong> is ready to download. Your saved ledger data will be kept safe.</p>`;
+    actions = `
+      <div style="display:flex;gap:8px;justify-content:flex-end;">
+        <button class="btn secondary" id="dismissUpdateBtn">Later</button>
+        <button class="btn" id="downloadUpdateBtn">⬇ Download &amp; Update</button>
+      </div>`;
+  } else if(st==='downloading'){
+    const pct = Number(updateState.percent)||0;
+    body = `<p style="font-size:13.5px;margin:0 0 14px;">Downloading update <strong>v${ver}</strong>… <strong>${pct}%</strong></p>`;
+    actions = `<button class="btn" disabled style="width:100%;opacity:.7;">Downloading ${pct}%…</button>`;
+  } else if(st==='downloaded'){
+    body = `<p style="font-size:13.5px;margin:0 0 14px;">Update <strong>v${ver}</strong> downloaded. Restarting to install…</p>`;
+    actions = `<button class="btn" id="installUpdateBtn" style="width:100%;">Restart &amp; Install Now</button>`;
+  }
+  return `
+  <div class="overlay" id="updateOverlay"></div>
+  <div class="whatsnew-modal" style="max-width:420px;">
+    <h3 style="margin-top:0;">🆕 Update Available</h3>
+    ${body}
+    ${actions}
   </div>`;
 }
 
@@ -723,7 +771,7 @@ function allKnownProducts(){
 function renderNewEntry(){
   const isItemsType = draft.type==='sale' || draft.type==='purchase';
   const parties = state.parties.filter(p => draft.type==='sale' ? p.type==='customer' : draft.type==='purchase' ? p.type==='supplier' : true);
-  const totals = isItemsType ? entryTotals(draft.items, draft.cgstRate, draft.sgstRate, draft.gstType, draft.igstRate, draft.packaging, draft.commission, draft.commissionType) : null;
+  const totals = isItemsType ? entryTotals(draft.items, draft.cgstRate, draft.sgstRate, draft.gstType, draft.igstRate, draft.packaging, draft.commission, draft.commissionType, draft.taxType) : null;
 
   return `
     <h2 class="section-title">${editingEntryId ? 'Edit Entry' : 'New Entry'}</h2>
@@ -801,14 +849,16 @@ function renderNewEntry(){
       <div class="type-picker" style="margin-bottom:10px;">
         <div class="type-opt ${draft.gstType==='intra'?'active sale':''}" data-set-gsttype="intra">Intra-state (CGST + SGST)</div>
         <div class="type-opt ${draft.gstType==='inter'?'active purchase':''}" data-set-gsttype="inter">Inter-state (IGST)</div>
+        <div class="type-opt ${draft.taxType!=='amount'?'active sale':''}" data-set-taxtype="percent">Tax in %</div>
+        <div class="type-opt ${draft.taxType==='amount'?'active purchase':''}" data-set-taxtype="amount">Tax in ₹ Amount</div>
       </div>
 
       <div class="form-row" style="max-width:420px;">
         ${draft.gstType==='intra' ? `
-          <div class="field"><label>CGST %</label><input type="number" id="cgstRate" step="any" value="${draft.cgstRate}"></div>
-          <div class="field"><label>SGST %</label><input type="number" id="sgstRate" step="any" value="${draft.sgstRate}"></div>
+          <div class="field"><label>${draft.taxType==='amount'?'CGST (₹)':'CGST %'}</label><input type="number" min="0" id="cgstRate" step="any" value="${draft.cgstRate}"></div>
+          <div class="field"><label>${draft.taxType==='amount'?'SGST (₹)':'SGST %'}</label><input type="number" min="0" id="sgstRate" step="any" value="${draft.sgstRate}"></div>
         ` : `
-          <div class="field"><label>IGST %</label><input type="number" id="igstRate" step="any" value="${draft.igstRate}"></div>
+          <div class="field"><label>${draft.taxType==='amount'?'IGST (₹)':'IGST %'}</label><input type="number" min="0" id="igstRate" step="any" value="${draft.igstRate}"></div>
         `}
       </div>
 
@@ -893,9 +943,9 @@ function buildLedgerRows(sel, includeDeleteBtn){
     const itemLines = (e.items||[]).map(it=>`<div class="item-line">${escapeHtml(it.product)} — ${it.qty} ${it.unit} × ₹${fmt(it.rate)} = ₹${fmt((Number(it.qty)||0)*(Number(it.rate)||0))}</div>`).join('');
     const gstLines = e.items ? `
       ${e.packaging?`<div class="item-line">Packaging Charges — ₹${fmt(e.packaging)}</div>`:''}
-      ${e.cgstAmt?`<div class="item-line">CGST (${e.cgstRate}%) — ₹${fmt(e.cgstAmt)}</div>`:''}
-      ${e.sgstAmt?`<div class="item-line">SGST (${e.sgstRate}%) — ₹${fmt(e.sgstAmt)}</div>`:''}
-      ${e.igstAmt?`<div class="item-line">IGST (${e.igstRate}%) — ₹${fmt(e.igstAmt)}</div>`:''}
+      ${e.cgstAmt?`<div class="item-line">CGST${e.taxType==='amount'?'':' ('+e.cgstRate+'%)'} — ₹${fmt(e.cgstAmt)}</div>`:''}
+      ${e.sgstAmt?`<div class="item-line">SGST${e.taxType==='amount'?'':' ('+e.sgstRate+'%)'} — ₹${fmt(e.sgstAmt)}</div>`:''}
+      ${e.igstAmt?`<div class="item-line">IGST${e.taxType==='amount'?'':' ('+e.igstRate+'%)'} — ₹${fmt(e.igstAmt)}</div>`:''}
       ${e.commission?`<div class="item-line">Commission Charges${e.commissionType==='percent' ? ' ('+e.commissionValue+'% of taxable)' : ''} — − ₹${fmt(e.commission)}</div>`:''}
       <div class="item-line">Round off — ₹${fmt(e.roundoff)}</div>` : '';
     const particularsTitle = e.type==='sale' ? 'Sales' : e.type==='purchase' ? 'Purchase' : e.type==='receipt' ? `Receipt [${e.mode||'Cash'}]` : `Payment [${e.mode||'Cash'}]`;
@@ -1034,7 +1084,9 @@ function renderSettings(){
     ${window.ledgerAPI && window.ledgerAPI.checkUpdates ? `
       ${updateState.status==='downloaded'
         ? `<button class="btn" id="installUpdateBtn" style="width:100%;margin-bottom:8px;">Restart & Update to v${escapeHtml(updateState.version||'')}</button>`
-        : `<button class="btn secondary" id="checkUpdatesBtn" style="width:100%;margin-bottom:6px;">Check for Updates</button>`}
+        : updateState.status==='available'
+          ? `<button class="btn" id="downloadUpdateBtn" style="width:100%;margin-bottom:8px;">⬇ Download & Update to v${escapeHtml(updateState.version||'')}</button>`
+          : `<button class="btn secondary" id="checkUpdatesBtn" style="width:100%;margin-bottom:6px;">Check for Updates</button>`}
       <div id="updateStatusNote" style="font-size:11px;color:var(--ink-soft);text-align:center;margin-bottom:10px;">${escapeHtml(updateStatusText())}</div>
     ` : ''}
     <div style="font-family:var(--font-mono);font-size:11px;color:var(--ink-soft);text-align:center;">
@@ -1081,12 +1133,12 @@ function initEventDelegation(){
   // Click targets: every button, tab, and data-action element in the app
   const CLICK_SEL = [
     '#printBtn','#settingsBtn','#settingsCloseBtn','#settingsOverlay',
-    '#saveSettingsBtn','#resetDataBtn','#checkUpdatesBtn','#installUpdateBtn',
+    '#saveSettingsBtn','#resetDataBtn','#checkUpdatesBtn','#downloadUpdateBtn','#dismissUpdateBtn','#updateOverlay','#installUpdateBtn',
     '#addPartyBtn','#cancelEditPartyBtn','#addAgentBtn',
     '#addItemRow','#saveEntryBtn','#cancelEditEntryBtn',
     '#previewPrintBtn','#doPrintBtn','#waShareBtn','#closePreviewBtn',
     '#whatsNewBtn','#whatsNewLinkBtn','#whatsNewCloseBtn','#whatsNewCloseX','#whatsNewOverlay',
-    '[data-tab]','[data-set-type]','[data-set-gsttype]','[data-set-paid]','[data-set-view]',
+    '[data-tab]','[data-set-type]','[data-set-gsttype]','[data-set-taxtype]','[data-set-paid]','[data-set-view]',
     '[data-set-summary-mode]','[data-set-summary-basis]','#summaryClearFilter',
     '[data-edit-party]','[data-del-party]','[data-open-ledger]','[data-del-agent]',
     '[data-rm-item]','[data-del-entry]','[data-edit-entry]','[data-drop-idx]'
@@ -1125,11 +1177,25 @@ function initEventDelegation(){
       return;
     }
     if(id==='checkUpdatesBtn' && window.ledgerAPI && window.ledgerAPI.checkUpdates){
-      updateState = { status:'checking', version:'' };
+      updatePromptDismissed = false;
+      updateState = { status:'checking', version:'', percent:0 };
       render();
       window.ledgerAPI.checkUpdates().then(res=>{
-        if(res && !res.ok){ updateState = { status: res.reason || 'offline', version:'' }; render(); }
+        if(res && !res.ok){ updateState = { status: res.reason || 'offline', version:'', percent:0 }; render(); }
       });
+      return;
+    }
+    if(id==='downloadUpdateBtn' && window.ledgerAPI && window.ledgerAPI.downloadUpdate){
+      updatePromptDismissed = false;
+      updateState = Object.assign({}, updateState, { status:'downloading', percent:0 });
+      render();
+      window.ledgerAPI.downloadUpdate().then(res=>{
+        if(res && !res.ok){ updateState = { status: res.reason || 'offline', version:'', percent:0 }; render(); }
+      });
+      return;
+    }
+    if(id==='dismissUpdateBtn' || id==='updateOverlay'){
+      if(updateState.status!=='downloading'){ updatePromptDismissed = true; render(); }
       return;
     }
     if(id==='installUpdateBtn' && window.ledgerAPI && window.ledgerAPI.installUpdate){
@@ -1212,12 +1278,27 @@ function initEventDelegation(){
       return;
     }
     if(ds.setGsttype){ draft.gstType=ds.setGsttype; render(); return; }
+    if(ds.setTaxtype){
+      const nextMode = ds.setTaxtype;
+      if(nextMode !== draft.taxType){
+        draft.taxType = nextMode;
+        if(nextMode === 'amount'){
+          if(!editingEntryId){ draft.cgstRate = ''; draft.sgstRate = ''; draft.igstRate = ''; }
+        } else {
+          if(draft.cgstRate==='') draft.cgstRate = state.settings.cgstRate;
+          if(draft.sgstRate==='') draft.sgstRate = state.settings.sgstRate;
+          if(draft.igstRate==='') draft.igstRate = state.settings.igstRate || 5;
+        }
+      }
+      render(); return;
+    }
     if(ds.setPaid != null){ draft.paid=(ds.setPaid==='true'); render(); return; }
     if(id==='saveEntryBtn'){ saveEntry(); return; }
     if(id==='cancelEditEntryBtn'){
       editingEntryId = null;
       draft.items = [blankItem()];
       draft.amount = ''; draft.note = ''; draft.packaging = ''; draft.commission = ''; draft.commissionType = 'amount'; draft.paid = false;
+      draft.taxType = 'percent'; draft.cgstRate = state.settings.cgstRate; draft.sgstRate = state.settings.sgstRate; draft.igstRate = state.settings.igstRate || 5;
       currentTab = 'ledger';
       render();
       return;
@@ -1255,9 +1336,10 @@ function initEventDelegation(){
           ? en.items.map(it=>({ product: it.product||'', qty: String(it.qty??''), unit: it.unit||'Nos', rate: String(it.rate??'') }))
           : [blankItem()];
         draft.gstType = en.gstType || 'intra';
-        draft.cgstRate = en.cgstRate ?? state.settings.cgstRate;
-        draft.sgstRate = en.sgstRate ?? state.settings.sgstRate;
-        draft.igstRate = en.igstRate ?? (state.settings.igstRate||5);
+        draft.taxType = en.taxType || 'percent';
+        draft.cgstRate = en.taxType==='amount' ? (en.cgstAmt || 0) : (en.cgstRate ?? state.settings.cgstRate);
+        draft.sgstRate = en.taxType==='amount' ? (en.sgstAmt || 0) : (en.sgstRate ?? state.settings.sgstRate);
+        draft.igstRate = en.taxType==='amount' ? (en.igstAmt || 0) : (en.igstRate ?? (state.settings.igstRate||5));
         draft.packaging = en.packaging ? String(en.packaging) : '';
         draft.commissionType = en.commissionType || 'amount';
         const commVal = en.commissionType==='percent' ? en.commissionValue : en.commission;
@@ -1554,7 +1636,7 @@ function updateLineAndTotals(idxStr){
   updateTotalsBox();
 }
 function updateTotalsBox(){
-  const t = entryTotals(draft.items, draft.cgstRate, draft.sgstRate, draft.gstType, draft.igstRate, draft.packaging, draft.commission, draft.commissionType);
+  const t = entryTotals(draft.items, draft.cgstRate, draft.sgstRate, draft.gstType, draft.igstRate, draft.packaging, draft.commission, draft.commissionType, draft.taxType);
   const set = (id,val)=>{ const el=document.getElementById(id); if(el) el.textContent = '₹'+fmt(val); };
   set('tb-subtotal', t.subtotal); set('tb-packaging', t.packaging); set('tb-taxable', t.taxable);
   set('tb-cgst', t.cgstAmt); set('tb-sgst', t.sgstAmt); set('tb-igst', t.igstAmt);
@@ -1579,12 +1661,13 @@ function saveEntry(){
       .map(it=>({ product: it.product.trim(), qty: Number(it.qty)||0, unit: it.unit, rate: Number(it.rate)||0 }))
       .filter(it=> it.product && it.qty>0 && it.rate>=0);
     if(items.length===0){ showToast('⚠️ Add at least one product line with quantity and rate.'); return; }
-    const t = entryTotals(items, Number(draft.cgstRate)||0, Number(draft.sgstRate)||0, draft.gstType, Number(draft.igstRate)||0, draft.packaging, draft.commission, draft.commissionType);
+    const t = entryTotals(items, Number(draft.cgstRate)||0, Number(draft.sgstRate)||0, draft.gstType, Number(draft.igstRate)||0, draft.packaging, draft.commission, draft.commissionType, draft.taxType);
     entry.items = items;
     entry.gstType = draft.gstType;
-    entry.cgstRate = draft.gstType==='intra' ? (Number(draft.cgstRate)||0) : 0;
-    entry.sgstRate = draft.gstType==='intra' ? (Number(draft.sgstRate)||0) : 0;
-    entry.igstRate = draft.gstType==='inter' ? (Number(draft.igstRate)||0) : 0;
+    entry.taxType = draft.taxType || 'percent';
+    entry.cgstRate = (draft.gstType==='intra' && entry.taxType!=='amount') ? (Number(draft.cgstRate)||0) : 0;
+    entry.sgstRate = (draft.gstType==='intra' && entry.taxType!=='amount') ? (Number(draft.sgstRate)||0) : 0;
+    entry.igstRate = (draft.gstType==='inter' && entry.taxType!=='amount') ? (Number(draft.igstRate)||0) : 0;
     entry.subtotal = t.subtotal; entry.packaging = t.packaging; entry.taxable = t.taxable;
     entry.cgstAmt = t.cgstAmt; entry.sgstAmt = t.sgstAmt; entry.igstAmt = t.igstAmt;
     entry.commission = t.commission;
@@ -1613,6 +1696,7 @@ function saveEntry(){
   // reset draft but keep type/party for fast repeated entry
   draft.items = [blankItem()];
   draft.amount = ''; draft.note = ''; draft.packaging=''; draft.commission=''; draft.commissionType='amount'; draft.paid=false;
+  draft.taxType='percent'; draft.cgstRate=state.settings.cgstRate; draft.sgstRate=state.settings.sgstRate; draft.igstRate=state.settings.igstRate||5;
   if(existing){
     showToast('✅ Entry updated.');
     currentTab = 'ledger';
@@ -1636,11 +1720,13 @@ draft.sgstRate = state.settings.sgstRate;
 initEventDelegation(); // bound once — never needs to run again after re-renders
 if(window.ledgerAPI && window.ledgerAPI.onUpdateStatus){
   window.ledgerAPI.onUpdateStatus((data)=>{
-    updateState = data || { status:'', version:'' };
-    if(updateState.status==='downloaded'){
-      showToast(`✅ Update v${updateState.version||''} ready — open Settings to restart & update.`, 5000);
+    const prevVersion = updateState.version;
+    updateState = Object.assign({ status:'', version: prevVersion || '', percent:0 }, data || {});
+    if(updateState.status==='available' || updateState.status==='downloading' || updateState.status==='downloaded'){
+      render();
+    } else if(settingsOpen){
+      render();
     }
-    if(settingsOpen) render();
   });
 }
 loadData();

@@ -9,6 +9,7 @@ const dataDir = app.getPath('userData');
 const dataFile = path.join(dataDir, 'ledger-data.json');
 const backupFile = path.join(dataDir, 'ledger-data.backup.json');
 let mainWin = null;
+let installOnDownload = false;
 
 function sendUpdateStatus(status, info) {
   if (mainWin && !mainWin.isDestroyed()) {
@@ -17,14 +18,21 @@ function sendUpdateStatus(status, info) {
 }
 
 function setupAutoUpdater() {
-  autoUpdater.autoDownload = true;
+  autoUpdater.autoDownload = false;
   autoUpdater.autoInstallOnAppQuit = true;
 
   autoUpdater.on('checking-for-update', () => sendUpdateStatus('checking'));
   autoUpdater.on('update-available', (info) => sendUpdateStatus('available', { version: info.version }));
+  autoUpdater.on('download-progress', (p) => sendUpdateStatus('downloading', { percent: Math.round(p.percent || 0) }));
   autoUpdater.on('update-not-available', () => sendUpdateStatus('latest'));
-  autoUpdater.on('update-downloaded', (info) => sendUpdateStatus('downloaded', { version: info.version }));
+  autoUpdater.on('update-downloaded', (info) => {
+    sendUpdateStatus('downloaded', { version: info.version });
+    if (installOnDownload) {
+      setTimeout(() => autoUpdater.quitAndInstall(), 800);
+    }
+  });
   autoUpdater.on('error', () => {
+    installOnDownload = false;
     // Offline or no release yet — stay quiet unless manually triggered
     sendUpdateStatus('offline');
   });
@@ -111,6 +119,18 @@ ipcMain.handle('ledger:checkUpdates', async () => {
     await autoUpdater.checkForUpdates();
     return { ok: true };
   } catch (e) {
+    return { ok: false, reason: 'offline' };
+  }
+});
+
+ipcMain.handle('ledger:downloadUpdate', async () => {
+  if (!app.isPackaged) return { ok: false, reason: 'dev' };
+  try {
+    installOnDownload = true;
+    await autoUpdater.downloadUpdate();
+    return { ok: true };
+  } catch (e) {
+    installOnDownload = false;
     return { ok: false, reason: 'offline' };
   }
 });
